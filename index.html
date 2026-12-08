@@ -228,4 +228,341 @@
       todoForm: document.getElementById("todoForm"),
       titleInput: document.getElementById("titleInput"),
       categoryInput: document.getElementById("categoryInput"),
-      priorityInput: document.getElementById("priorityInput
+      priorityInput: document.getElementById("priorityInput"),
+      dueDateInput: document.getElementById("dueDateInput"),
+      notesInput: document.getElementById("notesInput"),
+      submitTodoBtn: document.getElementById("submitTodoBtn"),
+      cancelEditBtn: document.getElementById("cancelEditBtn"),
+      filterStatus: document.getElementById("filterStatus"),
+      searchInput: document.getElementById("searchInput"),
+      summaryText: document.getElementById("summaryText"),
+      todoList: document.getElementById("todoList"),
+    };
+
+    function setStatus(msg, type = "") {
+      el.statusMsg.textContent = msg;
+      el.statusMsg.className = `status ${type}`.trim();
+    }
+
+    function saveLocal() {
+      localStorage.setItem(STORAGE_TODOS_KEY, JSON.stringify(todos));
+    }
+
+    function loadLocal() {
+      try {
+        const raw = localStorage.getItem(STORAGE_TODOS_KEY);
+        todos = raw ? JSON.parse(raw) : [];
+      } catch {
+        todos = [];
+      }
+    }
+
+    // 支援雙引號、逗號與換行的簡易 RFC 4180 CSV 解析器
+    function parseCSV(text) {
+      const cleanText = text.replace(/^\uFEFF/, "");
+      const rows = [];
+      let row = [];
+      let field = "";
+      let inQuotes = false;
+
+      for (let i = 0; i < cleanText.length; i++) {
+        const ch = cleanText[i];
+        const next = cleanText[i + 1];
+
+        if (inQuotes) {
+          if (ch === '"' && next === '"') {
+            field += '"';
+            i++;
+          } else if (ch === '"') {
+            inQuotes = false;
+          } else {
+            field += ch;
+          }
+        } else {
+          if (ch === '"') {
+            inQuotes = true;
+          } else if (ch === ",") {
+            row.push(field);
+            field = "";
+          } else if (ch === "\r" && next === "\n") {
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+            i++;
+          } else if (ch === "\n" || ch === "\r") {
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+          } else {
+            field += ch;
+          }
+        }
+      }
+      if (field.length > 0 || row.length > 0) {
+        row.push(field);
+        rows.push(row);
+      }
+
+      if (rows.length < 2) return [];
+      const headers = rows[0].map((h) => h.trim());
+
+      return rows
+        .slice(1)
+        .filter((r) => r.some((cell) => cell.trim() !== ""))
+        .map((r, idx) => {
+          const obj = {};
+          headers.forEach((h, i) => {
+            obj[h] = (r[i] ?? "").trim();
+          });
+          return {
+            id: obj.id || String(Date.now() + idx),
+            title: obj.title || "(未命名事項)",
+            category: obj.category || "一般",
+            priority: ["high", "medium", "low"].includes(obj.priority) ? obj.priority : "medium",
+            due_date: obj.due_date || "",
+            completed: String(obj.completed).toLowerCase() === "true",
+            notes: obj.notes || "",
+          };
+        });
+    }
+
+    function escapeCsvField(val) {
+      const str = String(val ?? "");
+      if (/[",\n\r]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+      return str;
+    }
+
+    function toCSV(items) {
+      const headers = ["id", "title", "category", "priority", "due_date", "completed", "notes"];
+      const lines = [headers.join(",")];
+      for (const item of items) {
+        lines.push(
+          [
+            escapeCsvField(item.id),
+            escapeCsvField(item.title),
+            escapeCsvField(item.category),
+            escapeCsvField(item.priority),
+            escapeCsvField(item.due_date),
+            escapeCsvField(item.completed ? "true" : "false"),
+            escapeCsvField(item.notes),
+          ].join(",")
+        );
+      }
+      return "\uFEFF" + lines.join("\n");
+    }
+
+    async function syncFromCsvUrl(url) {
+      if (!url) {
+        setStatus("尚未設定 CSV 連結，目前使用本機儲存資料。", "");
+        return;
+      }
+      setStatus("正在同步 Google CSV...", "");
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const csvText = await res.text();
+        const parsed = parseCSV(csvText);
+        if (parsed.length === 0) {
+          throw new Error("未解析出有效待辦資料，請確認連結是否為純 CSV 格式。");
+        }
+        todos = parsed;
+        saveLocal();
+        render();
+        setStatus(`已同步 ${todos.length} 筆事項（${new Date().toLocaleTimeString()}）`, "ok");
+      } catch (err) {
+        setStatus(`同步失敗：${err.message}（請確認連結已發布為 CSV 且允許公開讀取）`, "err");
+      }
+    }
+
+    function resetForm() {
+      editingId = null;
+      el.formHeading.textContent = "新增待辦事項";
+      el.submitTodoBtn.textContent = "新增事項";
+      el.cancelEditBtn.style.display = "none";
+      el.todoForm.reset();
+      el.priorityInput.value = "medium";
+    }
+
+    function startEdit(id) {
+      const item = todos.find((t) => t.id === id);
+      if (!item) return;
+      editingId = item.id;
+      el.formHeading.textContent = "編輯待辦事項";
+      el.submitTodoBtn.textContent = "儲存修改";
+      el.cancelEditBtn.style.display = "inline-block";
+      el.titleInput.value = item.title;
+      el.categoryInput.value = item.category;
+      el.priorityInput.value = item.priority;
+      el.dueDateInput.value = item.due_date;
+      el.notesInput.value = item.notes;
+      el.titleInput.focus();
+    }
+
+    function toggleCompleted(id) {
+      todos = todos.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t));
+      saveLocal();
+      render();
+    }
+
+    function deleteTodo(id) {
+      todos = todos.filter((t) => t.id !== id);
+      if (editingId === id) resetForm();
+      saveLocal();
+      render();
+    }
+
+    function render() {
+      const statusFilter = el.filterStatus.value;
+      const keyword = el.searchInput.value.trim().toLowerCase();
+
+      const filtered = todos.filter((t) => {
+        if (statusFilter === "active" && t.completed) return false;
+        if (statusFilter === "completed" && !t.completed) return false;
+        if (keyword) {
+          const hay = `${t.title} ${t.category} ${t.notes}`.toLowerCase();
+          if (!hay.includes(keyword)) return false;
+        }
+        return true;
+      });
+
+      const doneCount = todos.filter((t) => t.completed).length;
+      el.summaryText.textContent = `共 ${todos.length} 筆（已完成 ${doneCount} 筆）`;
+
+      el.todoList.innerHTML = "";
+      if (filtered.length === 0) {
+        el.todoList.innerHTML = `<li class="sub" style="padding: 12px 0;">目前沒有符合條件的待辦事項。</li>`;
+        return;
+      }
+
+      for (const item of filtered) {
+        const li = document.createElement("li");
+        li.className = `todo-item ${item.completed ? "done" : ""}`;
+
+        const main = document.createElement("div");
+        main.className = "todo-main";
+
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = item.completed;
+        checkbox.style.marginTop = "4px";
+        checkbox.addEventListener("change", () => toggleCompleted(item.id));
+
+        const content = document.createElement("div");
+        const titleDiv = document.createElement("div");
+        titleDiv.className = "todo-title";
+        titleDiv.textContent = item.title;
+
+        const metaDiv = document.createElement("div");
+        metaDiv.className = "meta";
+
+        const catSpan = document.createElement("span");
+        catSpan.className = "tag";
+        catSpan.textContent = item.category || "一般";
+
+        const prioSpan = document.createElement("span");
+        prioSpan.className = `tag prio-${item.priority}`;
+        prioSpan.textContent = item.priority;
+
+        metaDiv.append(catSpan, prioSpan);
+        if (item.due_date) {
+          const dueSpan = document.createElement("span");
+          dueSpan.textContent = `到期：${item.due_date}`;
+          metaDiv.appendChild(dueSpan);
+        }
+
+        content.append(titleDiv, metaDiv);
+        if (item.notes) {
+          const notesDiv = document.createElement("div");
+          notesDiv.className = "notes";
+          notesDiv.textContent = item.notes;
+          content.appendChild(notesDiv);
+        }
+
+        main.append(checkbox, content);
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "secondary";
+        editBtn.textContent = "編輯";
+        editBtn.addEventListener("click", () => startEdit(item.id));
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "danger";
+        delBtn.textContent = "刪除";
+        delBtn.addEventListener("click", () => deleteTodo(item.id));
+
+        actions.append(editBtn, delBtn);
+        li.append(main, actions);
+        el.todoList.appendChild(li);
+      }
+    }
+
+    el.saveAndSyncBtn.addEventListener("click", () => {
+      const url = el.csvUrlInput.value.trim();
+      localStorage.setItem(STORAGE_URL_KEY, url);
+      syncFromCsvUrl(url);
+    });
+
+    el.exportCsvBtn.addEventListener("click", () => {
+      const blob = new Blob([toCSV(todos)], { type: "text/csv;charset=utf-8;" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "todo.csv";
+      a.click();
+      URL.revokeObjectURL(a.href);
+      setStatus("已下載最新 todo.csv", "ok");
+    });
+
+    el.todoForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const title = el.titleInput.value.trim();
+      if (!title) return;
+
+      const payload = {
+        title,
+        category: el.categoryInput.value.trim() || "一般",
+        priority: el.priorityInput.value,
+        due_date: el.dueDateInput.value,
+        notes: el.notesInput.value.trim(),
+      };
+
+      if (editingId) {
+        todos = todos.map((t) => (t.id === editingId ? { ...t, ...payload } : t));
+        setStatus("已更新待辦事項", "ok");
+      } else {
+        todos.unshift({
+          id: String(Date.now()),
+          completed: false,
+          ...payload,
+        });
+        setStatus("已新增待辦事項", "ok");
+      }
+
+      saveLocal();
+      render();
+      resetForm();
+    });
+
+    el.cancelEditBtn.addEventListener("click", resetForm);
+    el.filterStatus.addEventListener("change", render);
+    el.searchInput.addEventListener("input", render);
+
+    // 初始化
+    const savedUrl = localStorage.getItem(STORAGE_URL_KEY) || "";
+    el.csvUrlInput.value = savedUrl;
+    loadLocal();
+    render();
+    if (savedUrl) {
+      syncFromCsvUrl(savedUrl);
+    }
+  </script>
+</body>
+</html>
