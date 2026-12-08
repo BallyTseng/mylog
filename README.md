@@ -1,0 +1,2 @@
+# mylog
+record my log
