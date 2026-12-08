@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Todo 清單（Google CSV 同步版）</title>
+  <title>Todo 待辦事項</title>
   <style>
     :root {
       --bg: #f5f7fa;
@@ -45,7 +45,7 @@
       flex-wrap: wrap;
       margin-top: 12px;
     }
-    input, select, textarea {
+    input, select {
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 9px 12px;
@@ -163,15 +163,17 @@
   <div class="container">
     <div class="card">
       <h1>Todo 待辦事項</h1>
-      <p class="sub">支援輸入 Google CSV 連結同步、即時新增／編輯／刪除與匯出 CSV</p>
+      <p class="sub">輸入雲端同步端點即可拉取與推送資料，亦支援本機暫存與匯出 CSV</p>
 
       <div class="row">
         <input
-          id="csvUrlInput"
+          id="apiUrlInput"
           type="url"
-          placeholder="貼上 Google 試算表發布的 CSV 連結（https://docs.google.com/spreadsheets/.../pub?output=csv）"
+          placeholder="輸入雲端同步端點（/exec）"
+          title="輸入雲端同步端點後按儲存並拉取"
         />
-        <button id="saveAndSyncBtn" type="button">儲存並同步</button>
+        <button id="saveAndPullBtn" type="button">儲存並拉取</button>
+        <button id="pushToApiBtn" type="button" class="secondary">推送到雲端</button>
         <button id="exportCsvBtn" type="button" class="secondary">匯出 CSV</button>
       </div>
       <div id="statusMsg" class="status"></div>
@@ -213,15 +215,16 @@
   </div>
 
   <script>
-    const STORAGE_TODOS_KEY = "todo_csv_app_items_v1";
-    const STORAGE_URL_KEY = "todo_csv_app_url_v1";
+    const STORAGE_TODOS_KEY = "todo_cloud_sync_items_v1";
+    const STORAGE_API_KEY = "todo_cloud_sync_exec_url_v1";
 
     let todos = [];
     let editingId = null;
 
     const el = {
-      csvUrlInput: document.getElementById("csvUrlInput"),
-      saveAndSyncBtn: document.getElementById("saveAndSyncBtn"),
+      apiUrlInput: document.getElementById("apiUrlInput"),
+      saveAndPullBtn: document.getElementById("saveAndPullBtn"),
+      pushToApiBtn: document.getElementById("pushToApiBtn"),
       exportCsvBtn: document.getElementById("exportCsvBtn"),
       statusMsg: document.getElementById("statusMsg"),
       formHeading: document.getElementById("formHeading"),
@@ -257,77 +260,6 @@
       }
     }
 
-    // 支援雙引號、逗號與換行的簡易 RFC 4180 CSV 解析器
-    function parseCSV(text) {
-      const cleanText = text.replace(/^\uFEFF/, "");
-      const rows = [];
-      let row = [];
-      let field = "";
-      let inQuotes = false;
-
-      for (let i = 0; i < cleanText.length; i++) {
-        const ch = cleanText[i];
-        const next = cleanText[i + 1];
-
-        if (inQuotes) {
-          if (ch === '"' && next === '"') {
-            field += '"';
-            i++;
-          } else if (ch === '"') {
-            inQuotes = false;
-          } else {
-            field += ch;
-          }
-        } else {
-          if (ch === '"') {
-            inQuotes = true;
-          } else if (ch === ",") {
-            row.push(field);
-            field = "";
-          } else if (ch === "\r" && next === "\n") {
-            row.push(field);
-            rows.push(row);
-            row = [];
-            field = "";
-            i++;
-          } else if (ch === "\n" || ch === "\r") {
-            row.push(field);
-            rows.push(row);
-            row = [];
-            field = "";
-          } else {
-            field += ch;
-          }
-        }
-      }
-      if (field.length > 0 || row.length > 0) {
-        row.push(field);
-        rows.push(row);
-      }
-
-      if (rows.length < 2) return [];
-      const headers = rows[0].map((h) => h.trim());
-
-      return rows
-        .slice(1)
-        .filter((r) => r.some((cell) => cell.trim() !== ""))
-        .map((r, idx) => {
-          const obj = {};
-          headers.forEach((h, i) => {
-            obj[h] = (r[i] ?? "").trim();
-          });
-          return {
-            id: obj.id || String(Date.now() + idx),
-            title: obj.title || "(未命名事項)",
-            category: obj.category || "一般",
-            priority: ["high", "medium", "low"].includes(obj.priority) ? obj.priority : "medium",
-            due_date: obj.due_date || "",
-            completed: String(obj.completed).toLowerCase() === "true",
-            notes: obj.notes || "",
-          };
-        });
-    }
-
     function escapeCsvField(val) {
       const str = String(val ?? "");
       if (/[",\n\r]/.test(str)) {
@@ -355,26 +287,63 @@
       return "\uFEFF" + lines.join("\n");
     }
 
-    async function syncFromCsvUrl(url) {
-      if (!url) {
-        setStatus("尚未設定 CSV 連結，目前使用本機儲存資料。", "");
+    function getEndpoint() {
+      return el.apiUrlInput.value.trim() || localStorage.getItem(STORAGE_API_KEY) || "";
+    }
+
+    async function pullFromCloud(endpoint) {
+      if (!endpoint) {
+        setStatus("尚未輸入雲端同步端點，目前僅使用本機儲存。", "");
         return;
       }
-      setStatus("正在同步 Google CSV...", "");
+      setStatus("正在從雲端拉取資料...", "");
       try {
-        const res = await fetch(url, { cache: "no-store" });
+        const res = await fetch(endpoint, { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const csvText = await res.text();
-        const parsed = parseCSV(csvText);
-        if (parsed.length === 0) {
-          throw new Error("未解析出有效待辦資料，請確認連結是否為純 CSV 格式。");
+        const data = await res.json();
+        if (data && data.ok === false) {
+          throw new Error(data.error || "雲端回傳失敗");
         }
-        todos = parsed;
+        const list = Array.isArray(data) ? data : data.todos;
+        if (!Array.isArray(list)) throw new Error("回傳格式缺少 todos 陣列");
+
+        todos = list.map((item, idx) => ({
+          id: String(item.id || Date.now() + idx),
+          title: String(item.title || "(未命名事項)"),
+          category: String(item.category || "一般"),
+          priority: ["high", "medium", "low"].includes(item.priority) ? item.priority : "medium",
+          due_date: item.due_date ? String(item.due_date).slice(0, 10) : "",
+          completed: String(item.completed).toLowerCase() === "true",
+          notes: String(item.notes || ""),
+        }));
         saveLocal();
         render();
-        setStatus(`已同步 ${todos.length} 筆事項（${new Date().toLocaleTimeString()}）`, "ok");
+        setStatus(`已拉取 ${todos.length} 筆事項（${new Date().toLocaleTimeString()}）`, "ok");
       } catch (err) {
-        setStatus(`同步失敗：${err.message}（請確認連結已發布為 CSV 且允許公開讀取）`, "err");
+        setStatus(`拉取失敗：${err.message}`, "err");
+      }
+    }
+
+    async function pushToCloud(endpoint) {
+      if (!endpoint) {
+        setStatus("請先輸入雲端同步端點才能推送到雲端。", "err");
+        return;
+      }
+      setStatus("正在推送變更到雲端...", "");
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ todos }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json().catch(() => ({}));
+        if (data && data.ok === false) {
+          throw new Error(data.error || "雲端寫入失敗");
+        }
+        setStatus(`已推送 ${todos.length} 筆事項到雲端（${new Date().toLocaleTimeString()}）`, "ok");
+      } catch (err) {
+        setStatus(`推送失敗：${err.message}`, "err");
       }
     }
 
@@ -505,10 +474,14 @@
       }
     }
 
-    el.saveAndSyncBtn.addEventListener("click", () => {
-      const url = el.csvUrlInput.value.trim();
-      localStorage.setItem(STORAGE_URL_KEY, url);
-      syncFromCsvUrl(url);
+    el.saveAndPullBtn.addEventListener("click", () => {
+      const endpoint = el.apiUrlInput.value.trim();
+      localStorage.setItem(STORAGE_API_KEY, endpoint);
+      pullFromCloud(endpoint);
+    });
+
+    el.pushToApiBtn.addEventListener("click", () => {
+      pushToCloud(getEndpoint());
     });
 
     el.exportCsvBtn.addEventListener("click", () => {
@@ -518,7 +491,7 @@
       a.download = "todo.csv";
       a.click();
       URL.revokeObjectURL(a.href);
-      setStatus("已下載最新 todo.csv", "ok");
+      setStatus("已匯出 todo.csv", "ok");
     });
 
     el.todoForm.addEventListener("submit", (e) => {
@@ -555,13 +528,12 @@
     el.filterStatus.addEventListener("change", render);
     el.searchInput.addEventListener("input", render);
 
-    // 初始化
-    const savedUrl = localStorage.getItem(STORAGE_URL_KEY) || "";
-    el.csvUrlInput.value = savedUrl;
+    const savedEndpoint = localStorage.getItem(STORAGE_API_KEY) || "";
+    el.apiUrlInput.value = savedEndpoint;
     loadLocal();
     render();
-    if (savedUrl) {
-      syncFromCsvUrl(savedUrl);
+    if (savedEndpoint) {
+      pullFromCloud(savedEndpoint);
     }
   </script>
 </body>
